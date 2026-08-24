@@ -30,22 +30,20 @@ Takes integrated progenitor orbits and produces the `df_orbits` table the
 pipeline consumes. This is upstream of everything else and does not touch stream
 coordinates at all.
 
-`orbits` is an object array of shape `(n_orbits, 2)`, where each row is
-`[times, coords]`, `times` has shape `(n_steps,)` and `coords` has shape
-`(n_steps, 6)` holding `x, y, z, vx, vy, vz`. Times are expected in **decreasing**
-order, as lookback times, because the function reverses them on entry.
+`orbits` is `n_orbits` pairs of `(times, coords)`, where `times` has shape
+`(n_steps,)` and `coords` has shape `(n_steps, 6)` holding `x, y, z, vx, vy, vz`.
+A list of pairs is the simplest way to hold that. Object arrays, 1-D or
+`(n_orbits, 2)`, work too, and so does a single pair for a single orbit. Time
+direction does not matter, lookback times running backwards and forward times
+running forwards both give the same table.
 
 ```python
 z = np.load("orbit_results.npz", allow_pickle=True)      # from your orbit integration
 times, xyz, vxyz = z["t_win"], z["orbit_xyz"], z["orbit_vxyz"]   # (216,), (16,216,3), (16,216,3)
 
-orbits = np.empty((xyz.shape[0], 2), dtype=object)
-for k in range(xyz.shape[0]):
-    orbits[k, 0] = times[::-1].copy()                      # decreasing
-    orbits[k, 1] = np.hstack([xyz[k], vxyz[k]])[::-1]      # (n_steps, 6)
+orbits = [(times, np.hstack([xyz[k], vxyz[k]])) for k in range(xyz.shape[0])]
 
-df_orbits = sa.compute_orbit_properties(orbits, central_mass=1e12)
-df_orbits.index = z["indices"]           # the original catalogue IDs
+df_orbits = sa.compute_orbit_properties(orbits, central_mass=1e12, index=z["indices"])
 df_orbits.index.name = "stream_index"
 ```
 
@@ -61,6 +59,11 @@ stream_index
 Distances in kpc, period in the time units of `times`. `central_mass` is optional
 and only feeds `eccentricity_osculating`, which is a point-mass approximation and
 has local meaning only. Pass `mu` directly if your units are not kpc, km/s, Msun.
+Positions alone are enough for every other column.
+
+Orbits do not have to share a time grid. Uneven sampling within one orbit is
+allowed too, and warns, because the FFT period estimate assumes a uniform grid.
+The `index` keyword labels the rows, here with the original catalogue IDs.
 
 The index does not have to be a `RangeIndex`. These are catalogue IDs of a
 16-stream subset drawn from a much larger run. `build_metrics_table` validates
@@ -284,8 +287,31 @@ table = sa.build_metrics_table(
     progress=tqdm,                       # wrap both per-stream loops
     method="ratio95", snr_threshold=3.0, # the published detection settings
     quantity_name="v_los",               # bin something other than phi2
+    compute_psd=False,                   # skip the spectra, the expensive half
+    extra_quantities={"v_los": v_los},   # a second binned quantity, suffixed columns
 )
 ```
+
+`compute_psd=False` drops the four `sa.PSD_COLUMNS` and leaves every other column
+untouched, which is the fast path while iterating. `extra_quantities` runs the
+binned family again on each quantity given and appends its block after the base
+table, suffixed with the quantity name. `sa.append_binned_metrics` does the same
+thing to a table that already exists.
+
+```python
+table = sa.append_binned_metrics(table, phi1, v_los, masks, lengths, quantity_name="v_los")
+table[["median_norm_wass", "median_norm_wass_v_los", "coef_of_var_stds_v_los"]]
+```
+
+To look at the per-bin dispersion itself rather than the scalar it collapses to:
+
+```python
+ax, profile = sa.plot_binned_dispersion(phi1, v_los, masks, lengths, quantity_name="v_los")
+```
+
+One point per bin, at the bin centre, showing the standard deviation of `v_los`
+left once the cubic trend along the track is removed. The returned frame carries
+the bin edges, counts, dispersions and their standard errors.
 
 ---
 

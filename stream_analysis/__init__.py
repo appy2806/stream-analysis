@@ -33,9 +33,10 @@ Layout
 ``orbits``
     Orbital diagnostics, peri, apo, period and eccentricity.
 ``plotting``
-    Figure helpers that are not part of any metric's definition.
+    Figure helpers that are not part of any metric's definition, including the
+    per-bin dispersion profile along the track.
 ``pipeline``
-    The metrics-table driver.
+    The metrics-table driver, optionally over more than one binned quantity.
 ``config``
     Every analysis hyperparameter, at the paper's values.
 
@@ -98,9 +99,17 @@ from .config import (
 from .density import compute_linearized_density
 from .geometry import measure_stream_length_width
 from .kinematics import compute_velocity_dispersion
-from .orbits import compute_orbit_properties
-from .pipeline import METRIC_COLUMNS, build_metrics_table
-from .plotting import summarize_bin_metrics
+from .orbits import compute_orbit_properties, normalize_orbits
+from .pipeline import (
+    BINNED_COLUMNS,
+    METRIC_COLUMNS,
+    ORBIT_COLUMNS,
+    PSD_COLUMNS,
+    append_binned_metrics,
+    binned_metric_columns,
+    build_metrics_table,
+)
+from .plotting import plot_binned_dispersion, summarize_bin_metrics
 from .spectra import (
     compute_sampling_psd_realizations,
     compute_welch_psd,
@@ -135,11 +144,18 @@ __all__ = [
     "bonferroni_correction",
     # orbits
     "compute_orbit_properties",
+    "normalize_orbits",
     # plotting
     "summarize_bin_metrics",
+    "plot_binned_dispersion",
     # pipeline
     "build_metrics_table",
+    "append_binned_metrics",
+    "binned_metric_columns",
     "METRIC_COLUMNS",
+    "BINNED_COLUMNS",
+    "PSD_COLUMNS",
+    "ORBIT_COLUMNS",
     # config
     "GeometryConfig",
     "KinematicsConfig",

@@ -689,3 +689,275 @@ def test_bin_plot_respects_the_panel_cap(streams, geometry):
         )
     assert len(plt.gcf().axes) == 6
     plt.close("all")
+
+
+# ------------------------------------------------ orbit input shapes and order
+
+
+@pytest.fixture(scope="module")
+def orbit_pairs(orbits):
+    """The same four orbits as a list of (times, coords) pairs, forward in time."""
+    return [(np.asarray(orbits[k, 0])[::-1].copy(), np.asarray(orbits[k, 1])[::-1].copy())
+            for k in range(4)]
+
+
+def test_orbit_container_shapes_agree(orbits, orbit_pairs):
+    """
+    Every accepted container gives the same table.
+
+    The historical implementation indexed ``orbits[:, 0]``, so only the
+    (n_orbits, 2) object array worked, even though the docstring described the
+    1-D array of pairs. Both work now, along with a plain list.
+    """
+    reference = sa.compute_orbit_properties(orbits, central_mass=1e12)
+
+    array_1d = np.empty(4, dtype=object)
+    for k in range(4):
+        array_1d[k] = (orbits[k, 0], orbits[k, 1])
+
+    for container in (array_1d, list(array_1d), orbit_pairs):
+        pd.testing.assert_frame_equal(
+            sa.compute_orbit_properties(container, central_mass=1e12), reference
+        )
+
+
+def test_time_direction_does_not_matter(orbits, orbit_pairs):
+    """
+    Lookback times and forward times give the same answer.
+
+    The old routine reversed unconditionally, so forward-ordered input produced
+    a negative sampling interval and a negative period.
+    """
+    backwards = sa.compute_orbit_properties(orbits, central_mass=1e12)
+    forwards = sa.compute_orbit_properties(orbit_pairs, central_mass=1e12)
+    pd.testing.assert_frame_equal(backwards, forwards)
+    assert (forwards["period"] > 0).all()
+
+
+def test_shuffled_times_are_sorted(orbit_pairs):
+    rng = np.random.default_rng(SEED)
+    times, coords = orbit_pairs[0]
+    order = rng.permutation(times.size)
+    shuffled = sa.compute_orbit_properties([(times[order], coords[order])])
+    straight = sa.compute_orbit_properties([orbit_pairs[0]])
+    pd.testing.assert_frame_equal(shuffled, straight)
+
+
+def test_transposed_coords_accepted(orbit_pairs):
+    times, coords = orbit_pairs[0]
+    pd.testing.assert_frame_equal(
+        sa.compute_orbit_properties([(times, coords.T)]),
+        sa.compute_orbit_properties([(times, coords)]),
+    )
+
+
+def test_single_pair_is_one_orbit(orbit_pairs):
+    df = sa.compute_orbit_properties(orbit_pairs[0])
+    assert len(df) == 1
+    pd.testing.assert_frame_equal(df, sa.compute_orbit_properties([orbit_pairs[0]]))
+
+
+def test_ragged_orbits(orbit_pairs):
+    """Orbits need not share a time grid."""
+    times, coords = orbit_pairs[1]
+    ragged = [orbit_pairs[0], (times[:300], coords[:300])]
+    df = sa.compute_orbit_properties(ragged, central_mass=1e12)
+    assert len(df) == 2
+    # The first orbit is untouched by the presence of a shorter second one.
+    pd.testing.assert_series_equal(
+        df.iloc[0], sa.compute_orbit_properties([orbit_pairs[0]], central_mass=1e12).iloc[0]
+    )
+
+
+def test_positions_only_orbits(orbit_pairs):
+    times, coords = orbit_pairs[0]
+    with pytest.warns(RuntimeWarning, match="fewer than six"):
+        df = sa.compute_orbit_properties([(times, coords[:, :3])], central_mass=1e12)
+    assert np.isnan(df["eccentricity_osculating"]).all()
+    assert np.isfinite(df["min_pericenter_dist"]).all()
+
+
+def test_uneven_sampling_warns(orbit_pairs):
+    rng = np.random.default_rng(SEED)
+    _times, coords = orbit_pairs[0]
+    uneven = np.sort(rng.uniform(0.0, 5.0, coords.shape[0]))
+    with pytest.warns(RuntimeWarning, match="not uniformly sampled"):
+        sa.compute_orbit_properties([(uneven, coords)])
+
+
+def test_orbit_index_is_carried_through(orbit_pairs):
+    df = sa.compute_orbit_properties(orbit_pairs, index=[7, 8, 9, 10])
+    assert list(df.index) == [7, 8, 9, 10]
+    with pytest.raises(ValueError, match="index has 2 labels"):
+        sa.compute_orbit_properties(orbit_pairs, index=[1, 2])
+
+
+@pytest.mark.parametrize(
+    "bad,match",
+    [
+        ([np.arange(5)], "not a \\(times, coords\\) pair"),
+        ([], "empty"),
+        (np.zeros((3, 2)), "numeric array"),
+    ],
+)
+def test_bad_orbit_containers_rejected(bad, match):
+    with pytest.raises(ValueError, match=match):
+        sa.compute_orbit_properties(bad)
+
+
+def test_mismatched_pair_rejected(orbit_pairs):
+    times, coords = orbit_pairs[0]
+    with pytest.raises(ValueError, match="coords must be"):
+        sa.compute_orbit_properties([(times[:10], coords)])
+
+
+# --------------------------------------------- optional and multiple quantities
+
+
+def test_psd_can_be_skipped(streams, geometry, orbits):
+    lengths, widths, masks = geometry
+    df_orbits = sa.compute_orbit_properties(orbits).iloc[:3]
+    args = (streams["phi1"], streams["phi2"], masks, lengths, widths, np.ones(3), df_orbits)
+
+    fast = sa.build_metrics_table(*args, compute_psd=False)
+    full = sa.build_metrics_table(*args, n_realizations=50)
+
+    assert list(fast.columns) == [c for c in sa.METRIC_COLUMNS if c not in sa.PSD_COLUMNS]
+    assert not any(c in fast.columns for c in sa.PSD_COLUMNS)
+    # Skipping the spectra changes nothing about the columns that remain.
+    pd.testing.assert_frame_equal(fast, full[fast.columns])
+
+
+def test_extra_quantities_append_a_suffixed_block(streams, geometry, orbits):
+    lengths, widths, masks = geometry
+    df_orbits = sa.compute_orbit_properties(orbits).iloc[:3]
+    v_los = streams["xv"][:, :, 3]
+
+    base = sa.build_metrics_table(
+        streams["phi1"], streams["phi2"], masks, lengths, widths, np.ones(3), df_orbits,
+        compute_psd=False,
+    )
+    both = sa.build_metrics_table(
+        streams["phi1"], streams["phi2"], masks, lengths, widths, np.ones(3), df_orbits,
+        compute_psd=False, extra_quantities={"v_los": v_los},
+    )
+
+    expected = list(base.columns) + sa.binned_metric_columns("_v_los")
+    assert list(both.columns) == expected
+    # The phi2 block is untouched by the presence of a second quantity.
+    pd.testing.assert_frame_equal(both[base.columns], base)
+
+
+def test_append_binned_metrics_matches_extra_quantities(streams, geometry, orbits):
+    lengths, widths, masks = geometry
+    df_orbits = sa.compute_orbit_properties(orbits).iloc[:3]
+    df_orbits.index = [101, 202, 303]
+    v_los = streams["xv"][:, :, 3]
+    args = (streams["phi1"], streams["phi2"], masks, lengths, widths, np.ones(3), df_orbits)
+
+    inline = sa.build_metrics_table(*args, compute_psd=False, extra_quantities={"v_los": v_los})
+    base = sa.build_metrics_table(*args, compute_psd=False)
+    appended = sa.append_binned_metrics(
+        base, streams["phi1"], v_los, masks, lengths, quantity_name="v_los"
+    )
+
+    pd.testing.assert_frame_equal(appended, inline)
+    assert list(appended.index) == [101, 202, 303]
+    assert appended.index.name == "stream_index"
+
+
+def test_append_binned_metrics_without_a_table(streams, geometry):
+    lengths, _widths, masks = geometry
+    v_los = streams["xv"][:, :, 3]
+    block = sa.append_binned_metrics(None, streams["phi1"], v_los, masks, lengths)
+    assert list(block.columns) == sa.binned_metric_columns("_v_los")
+    assert list(block.index) == [0, 1, 2]
+
+
+def test_append_binned_metrics_refuses_to_overwrite(streams, geometry):
+    lengths, _widths, masks = geometry
+    v_los = streams["xv"][:, :, 3]
+    block = sa.append_binned_metrics(None, streams["phi1"], v_los, masks, lengths)
+    with pytest.raises(ValueError, match="already in the table"):
+        sa.append_binned_metrics(block, streams["phi1"], v_los, masks, lengths)
+
+
+def test_binned_detrend_order_is_honoured(streams, geometry):
+    """A higher-order detrend leaves less scatter, and order 0 leaves the most."""
+    lengths, _widths, masks = geometry
+    m = masks[0]
+    phi1 = streams["phi1"][0, m] / lengths[0]
+    # A quantity with a strong quartic trend a cubic cannot fully remove.
+    quantity = 5.0 * phi1**4 + streams["phi2"][0, m]
+
+    scatter = {}
+    for order in (0, 3, 5):
+        df = sa.compute_local_binned_stats(phi1, quantity, detrend_order=order)
+        scatter[order] = df["std_phi2"].mean()
+    assert scatter[0] > scatter[3] > scatter[5]
+
+
+# -------------------------------------------------------- dispersion profile
+
+
+def test_binned_dispersion_profile(streams, geometry):
+    from matplotlib import pyplot as plt
+
+    lengths, _widths, masks = geometry
+    v_los = streams["xv"][:, :, 3]
+    plt.close("all")
+    ax, df = sa.plot_binned_dispersion(
+        streams["phi1"], v_los, masks, lengths, quantity_name="v_los"
+    )
+    assert list(df.columns) == [
+        "stream", "bin_left", "bin_right", "bin_center", "count", "std", "std_err",
+    ]
+    assert set(df["stream"]) == {0, 1, 2}
+    assert (df.groupby("stream").size() == 8).all()  # the eight bins of the paper
+    assert (df["std"] > 0).all()
+    assert (df["std_err"] > 0).all()
+    assert "deg" in ax.get_xlabel()
+    plt.close("all")
+
+
+def test_dispersion_profile_matches_the_binned_table(streams, geometry):
+    from matplotlib import pyplot as plt
+
+    lengths, _widths, masks = geometry
+    v_los = streams["xv"][:, :, 3]
+    plt.close("all")
+    _ax, df = sa.plot_binned_dispersion(
+        streams["phi1"][0], v_los[0], masks[0], lengths[0], quantity_name="v_los"
+    )
+    binned = sa.compute_local_binned_stats(
+        streams["phi1"][0, masks[0]] / lengths[0],
+        v_los[0, masks[0]],
+        quantity_name="v_los",
+    )
+    np.testing.assert_allclose(df["std"].to_numpy(), binned["std_v_los"].to_numpy())
+    plt.close("all")
+
+
+def test_dispersion_profile_x_units(streams, geometry):
+    from matplotlib import pyplot as plt
+
+    lengths, _widths, masks = geometry
+    v_los = streams["xv"][:, :, 3]
+    plt.close("all")
+    _ax_deg, deg = sa.plot_binned_dispersion(streams["phi1"], v_los, masks, lengths)
+    _ax_len, rel = sa.plot_binned_dispersion(
+        streams["phi1"], v_los, masks, lengths, x_units="length"
+    )
+    # Same bins, same dispersions, x axis rescaled by the stream length.
+    np.testing.assert_allclose(deg["std"], rel["std"])
+    assert deg["bin_center"].abs().max() > rel["bin_center"].abs().max()
+    assert rel["bin_center"].abs().max() < 1.0
+
+    with pytest.raises(ValueError, match="x_units"):
+        sa.plot_binned_dispersion(streams["phi1"], v_los, x_units="parsecs")
+    plt.close("all")
+
+
+def test_dispersion_profile_shape_mismatch(streams):
+    with pytest.raises(ValueError, match="expected"):
+        sa.plot_binned_dispersion(streams["phi1"], streams["phi2"][0, :10])

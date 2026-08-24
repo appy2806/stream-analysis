@@ -68,6 +68,7 @@ def compute_local_binned_stats(
     phi2_color: str = "r",
     axs=None,
     *,
+    detrend_order: int = 3,
     phi2: np.ndarray | None = None,  # deprecated name for `quantity`
 ) -> pd.DataFrame:
     """
@@ -104,6 +105,12 @@ def compute_local_binned_stats(
     plot_streambins : bool, default=False
         Whether to make the binned-stream plots.
         The rest of the flags are only active if True.
+    detrend_order : int, default=3, keyword-only
+        Order of the polynomial in `phi1` removed from the quantity before
+        binning, capped at ``n_points - 1``. The default 3 is the value used
+        throughout the paper. Raise it to 5 to match the polynomial
+        :func:`stream_analysis.kinematics.compute_velocity_dispersion` removes,
+        or set it to 0 to bin the raw quantity with only its mean removed.
 
     See type hints for the plotting and other flags.
 
@@ -140,8 +147,10 @@ def compute_local_binned_stats(
     A bin that receives no particles yields ``count`` 0 and NaN for every
     statistic.
 
-    The quantity is detrended against phi1 with a cubic polynomial before
-    binning, so `mean_<name>` is a residual mean rather than a raw mean.
+    The quantity is detrended against phi1 with a polynomial of order
+    `detrend_order`, a cubic by default, before binning. So `mean_<name>` is a
+    residual mean rather than a raw mean, and `std_<name>` is the scatter left
+    once the large-scale trend along the track is gone.
     """
 
     if phi2 is not None:
@@ -173,9 +182,9 @@ def compute_local_binned_stats(
     # A cubic in phi1 removes the large-scale curvature of the track, so that the
     # per-bin distributions measure local scatter rather than global shape. The
     # order drops for very short inputs, and a failed fit is silently skipped.
-    if phi1_local.size >= 2:
+    if phi1_local.size >= 2 and detrend_order >= 1:
         try:
-            polynom_order = min(3, phi1_local.size - 1)
+            polynom_order = min(detrend_order, phi1_local.size - 1)
             trend_coeffs = np.polyfit(phi1_local, phi2_local, int(polynom_order))
             phi2_local = phi2_local - np.polyval(trend_coeffs, phi1_local)
         except Exception:

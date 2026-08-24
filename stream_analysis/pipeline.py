@@ -31,11 +31,27 @@ Index alignment
     raises a clear error instead of silently pairing the wrong orbit with the
     wrong stream. Where the old code would have produced correct output, this
     produces identical output.
+
+Cost
+----
+The two metric families cost very different amounts. The binned family is a
+groupby and a handful of scipy tests per stream, milliseconds. The power-spectrum
+family runs ``n_realizations`` Monte Carlo resamplings per stream to build the
+sampling noise floor, and that dominates the runtime of the whole table. Pass
+``compute_psd=False`` to skip it while iterating on everything else.
+
+More than one quantity
+----------------------
+The binned family is generic in the quantity it bins. The paper bins phi2, and
+the same machinery applied to ``v_los`` gives the kinematic analogues. Pass
+``extra_quantities={"v_los": v_los_array}`` to get both families of columns in
+one table, or call :func:`append_binned_metrics` to add a quantity to a table
+that already exists.
 """
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
 
 import numpy as np
 import pandas as pd
@@ -49,7 +65,15 @@ from .spectra import (
     detect_stream_psd_metrics,
 )
 
-__all__ = ["build_metrics_table", "METRIC_COLUMNS"]
+__all__ = [
+    "build_metrics_table",
+    "append_binned_metrics",
+    "binned_metric_columns",
+    "METRIC_COLUMNS",
+    "BINNED_COLUMNS",
+    "PSD_COLUMNS",
+    "ORBIT_COLUMNS",
+]
 
 
 #: Binned-metric block, in the order compute_bin_diagnostics returns them.
@@ -80,7 +104,7 @@ _PSD_COLUMNS = [
     "min_lambda_band",  # minimum detectable scale
 ]
 
-#: Full column order of the returned table.
+#: Full column order of the returned table, with the power spectra included.
 METRIC_COLUMNS = (
     _BINNED_COLUMNS
     + [
@@ -92,6 +116,84 @@ METRIC_COLUMNS = (
     + _ORBIT_COLUMNS
     + _PSD_COLUMNS
 )
+
+#: Public aliases of the three blocks, for callers that select on them.
+BINNED_COLUMNS = list(_BINNED_COLUMNS)
+PSD_COLUMNS = list(_PSD_COLUMNS)
+ORBIT_COLUMNS = list(_ORBIT_COLUMNS)
+
+
+def binned_metric_columns(suffix: str = "") -> list[str]:
+    """
+    Return the names of one binned-metric block.
+
+    Parameters
+    ----------
+    suffix : str
+        Appended to every name. Empty for the phi2 block of the base table,
+        ``"_v_los"`` for a block appended by :func:`append_binned_metrics` under
+        that quantity name.
+
+    Returns
+    -------
+    list of str
+        The seven diagnostics in the order
+        :func:`stream_analysis.binned.compute_bin_diagnostics` returns them,
+        followed by the derived ``coef_of_var_stds``.
+    """
+    return [f"{c}{suffix}" for c in _BINNED_COLUMNS + ["coef_of_var_stds"]]
+
+
+def _resolve_positions(index: pd.Index, n_streams: int, what: str = "df_orbits") -> np.ndarray:
+    """
+    Turn a table index into row positions in the stream arrays.
+
+    Parameters
+    ----------
+    index : pandas.Index
+        Index of the table being aligned, one label per stream.
+    n_streams : int
+        Number of streams in the coordinate arrays.
+    what : str
+        Name of the table, used in error messages.
+
+    Returns
+    -------
+    np.ndarray
+        Integer positions into the stream arrays, one per row, in the order the
+        rows appear.
+
+    Raises
+    ------
+    ValueError
+        If the table has a different number of rows than there are streams, if
+        its index is not integral, or if the index has duplicates.
+    """
+    if len(index) != n_streams:
+        raise ValueError(
+            f"{what} has {len(index)} rows but the stream arrays hold "
+            f"{n_streams} streams. One row per stream is required."
+        )
+
+    if index.has_duplicates:
+        dupes = index[index.duplicated()].unique().tolist()
+        raise ValueError(f"{what}.index has duplicate values {dupes}. Rows cannot be aligned.")
+
+    values = np.asarray(index)
+    if not np.issubdtype(values.dtype, np.integer):
+        raise ValueError(
+            f"{what}.index has dtype {values.dtype}, which cannot address rows of the "
+            "stream arrays. Use an integer index of stream row positions."
+        )
+
+    # A sparse index of original catalogue IDs is the common case, for example a
+    # 16-stream subset drawn from a 5000-stream run. Positions are taken in row
+    # order rather than from the index values whenever the values do not
+    # themselves address the arrays.
+    if values.min() >= 0 and values.max() < n_streams:
+        return values
+
+    return np.arange(n_streams)
 
 
 def _validate_alignment(df_orbits: pd.DataFrame, n_streams: int) -> np.ndarray:
@@ -114,9 +216,8 @@ def _validate_alignment(df_orbits: pd.DataFrame, n_streams: int) -> np.ndarray:
     Raises
     ------
     ValueError
-        If the table has a different number of rows than there are streams, if
-        its index is not integral, if any index value falls outside the stream
-        arrays, if the index has duplicates, or if a required column is missing.
+        If a required column is missing, or if the index cannot address rows of
+        the stream arrays. See :func:`_resolve_positions`.
     """
     missing = [c for c in _ORBIT_COLUMNS if c not in df_orbits.columns]
     if missing:
@@ -125,31 +226,195 @@ def _validate_alignment(df_orbits: pd.DataFrame, n_streams: int) -> np.ndarray:
             f"Expected all of {_ORBIT_COLUMNS}."
         )
 
-    if len(df_orbits) != n_streams:
+    return _resolve_positions(df_orbits.index, n_streams)
+
+
+def _binned_block(
+    phi1: np.ndarray,
+    quantity: np.ndarray,
+    masks: np.ndarray,
+    lengths: np.ndarray,
+    positions: np.ndarray,
+    index: pd.Index,
+    *,
+    bin_size: float,
+    quantity_name: str,
+    detrend_order: int,
+    wrap: Callable[[Iterable], Iterable],
+    **binned_kwargs: Any,
+) -> pd.DataFrame:
+    """
+    Run the localized binned family over every stream for one quantity.
+
+    Parameters
+    ----------
+    phi1, quantity, masks : np.ndarray, shape (S, N)
+        Along-stream coordinates, the quantity being binned, and the membership
+        masks.
+    lengths : np.ndarray, shape (S,)
+        Stream lengths, used to rescale phi1 before binning.
+    positions : np.ndarray, shape (S,)
+        Row positions of the streams, in output row order.
+    index : pandas.Index
+        Index for the returned frame.
+    bin_size, quantity_name, detrend_order : keyword-only
+        Forwarded to :func:`stream_analysis.binned.compute_local_binned_stats`.
+    wrap : callable
+        Progress wrapper applied to the loop.
+    **binned_kwargs
+        Anything else forwarded to ``compute_local_binned_stats``.
+
+    Returns
+    -------
+    pandas.DataFrame
+        The seven diagnostics plus the derived ``coef_of_var_stds``, unsuffixed.
+    """
+    metrics = []
+    for pos in wrap(positions):
+        df = compute_local_binned_stats(
+            phi1[pos, masks[pos]] / lengths[pos],
+            quantity[pos, masks[pos]],
+            bin_size=bin_size,
+            quantity_name=quantity_name,
+            detrend_order=detrend_order,
+            **binned_kwargs,
+        )
+        metrics.append(compute_bin_diagnostics(df, quantity_name=quantity_name))
+
+    block = pd.DataFrame(metrics, columns=_BINNED_COLUMNS, index=index)
+    block["coef_of_var_stds"] = block["std_std_bins"] / block["mean_std_bins"]
+    return block
+
+
+def append_binned_metrics(
+    df: pd.DataFrame | None,
+    phi1: np.ndarray,
+    quantity: np.ndarray,
+    masks: np.ndarray,
+    lengths: np.ndarray,
+    *,
+    quantity_name: str = "v_los",
+    suffix: str | None = None,
+    bin_size: float = BINNED.bin_size,
+    detrend_order: int = BINNED.quantity_detrend_order,
+    progress: Callable[[Iterable], Iterable] | None = None,
+    **binned_kwargs: Any,
+) -> pd.DataFrame:
+    """
+    Add the binned metrics for one more quantity to an existing table.
+
+    The localized binned family does not care what it bins. The paper bins phi2,
+    the across-track offset. Binning `v_los` instead, with the same eight bins
+    and the same rescaled phi1, gives the kinematic analogues of the same
+    metrics. This function computes that block and joins it onto a table you
+    already have, with every column suffixed so the two blocks sit side by side.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame or None
+        Table to append to, one row per stream, typically the output of
+        :func:`build_metrics_table`. Its index does the alignment, exactly as
+        `df_orbits` does in the pipeline. Pass None to get the block on its own
+        with a ``0..S-1`` index.
+    phi1 : np.ndarray, shape (S, N)
+        Along-stream coordinates in degrees, one row per stream.
+    quantity : np.ndarray, shape (S, N)
+        The per-particle quantity to bin, for example line-of-sight velocity.
+    masks : np.ndarray of bool, shape (S, N)
+        Membership masks.
+    lengths : np.ndarray, shape (S,)
+        Stream lengths in degrees, the rescaling applied to phi1 before binning.
+    quantity_name : str, keyword-only
+        Name of the quantity. Sets the per-bin column names inside the binned
+        frame and, by default, the suffix on the appended columns.
+    suffix : str or None, keyword-only
+        Suffix for the appended columns. Defaults to ``"_" + quantity_name``.
+        Pass ``""`` only when `df` is None, since an empty suffix collides with
+        the base table's own binned columns.
+    bin_size : float, keyword-only
+        Bin width along the length-rescaled phi1. The default 1/8 gives the
+        eight bins of the paper.
+    detrend_order : int, keyword-only
+        Order of the polynomial in phi1 removed from the quantity before binning.
+    progress : callable or None, keyword-only
+        Optional wrapper applied to the per-stream loop, for example ``tqdm``.
+    **binned_kwargs
+        Forwarded to :func:`stream_analysis.binned.compute_local_binned_stats`.
+
+    Returns
+    -------
+    pandas.DataFrame
+        A copy of `df` with the eight suffixed columns appended, or the block
+        alone when `df` is None. The input frame is not modified.
+
+    Raises
+    ------
+    ValueError
+        If `df` cannot be aligned to the stream arrays, or if the suffixed
+        columns would collide with columns already in `df`.
+
+    Examples
+    --------
+    >>> table = sa.build_metrics_table(phi1, phi2, masks, lengths, widths,
+    ...                                sigma_v, df_orbits)
+    >>> table = sa.append_binned_metrics(table, phi1, v_los, masks, lengths,
+    ...                                  quantity_name="v_los")
+    >>> table[["median_norm_wass", "median_norm_wass_v_los"]]
+    """
+    phi1 = np.asarray(phi1)
+    quantity = np.asarray(quantity)
+    masks = np.asarray(masks)
+    lengths = np.asarray(lengths)
+
+    if quantity.shape != phi1.shape:
         raise ValueError(
-            f"df_orbits has {len(df_orbits)} rows but the stream arrays hold "
-            f"{n_streams} streams. One row per stream is required."
+            f"quantity has shape {quantity.shape} but phi1 has shape {phi1.shape}. "
+            "One row per stream and one column per particle is required for both."
         )
 
-    if df_orbits.index.has_duplicates:
-        dupes = df_orbits.index[df_orbits.index.duplicated()].unique().tolist()
-        raise ValueError(f"df_orbits.index has duplicate values {dupes}. Rows cannot be aligned.")
+    n_streams = phi1.shape[0]
+    if df is None:
+        index = pd.RangeIndex(n_streams)
+        positions = np.arange(n_streams)
+    else:
+        index = df.index
+        positions = _resolve_positions(index, n_streams, what="df")
 
-    index = np.asarray(df_orbits.index)
-    if not np.issubdtype(index.dtype, np.integer):
+    if suffix is None:
+        suffix = f"_{quantity_name}"
+
+    def _wrap(it):
+        return progress(it) if progress is not None else it
+
+    block = _binned_block(
+        phi1,
+        quantity,
+        masks,
+        lengths,
+        positions,
+        index,
+        bin_size=bin_size,
+        quantity_name=quantity_name,
+        detrend_order=detrend_order,
+        wrap=_wrap,
+        **binned_kwargs,
+    )
+    block.columns = [f"{c}{suffix}" for c in block.columns]
+
+    if df is None:
+        block.index.name = "stream_index"
+        return block
+
+    clashes = [c for c in block.columns if c in df.columns]
+    if clashes:
         raise ValueError(
-            f"df_orbits.index has dtype {index.dtype}, which cannot address rows of the "
-            "stream arrays. Use an integer index of stream row positions."
+            f"Columns {clashes} are already in the table. Pass a different "
+            "quantity_name or an explicit suffix."
         )
 
-    # A sparse index of original catalogue IDs is the common case, for example a
-    # 16-stream subset drawn from a 5000-stream run. Positions are taken in row
-    # order rather than from the index values whenever the values do not
-    # themselves address the arrays.
-    if index.min() >= 0 and index.max() < n_streams:
-        return index
-
-    return np.arange(n_streams)
+    out = pd.concat([df, block], axis=1)
+    out.index.name = df.index.name
+    return out
 
 
 def build_metrics_table(
@@ -162,9 +427,12 @@ def build_metrics_table(
     df_orbits: pd.DataFrame,
     *,
     checkpoint_path: str | Path | None = None,
+    compute_psd: bool = True,
+    extra_quantities: Mapping[str, np.ndarray] | None = None,
     method: str = SPECTRA.method,
     snr_threshold: float | None = None,
     bin_size: float = BINNED.bin_size,
+    detrend_order: int = BINNED.quantity_detrend_order,
     bin_width: float = DENSITY.bin_width,
     smoothing_sigma: float = DENSITY.smoothing_sigma,
     n_realizations: int = SPECTRA.n_realizations,
@@ -185,7 +453,8 @@ def build_metrics_table(
     quantity : np.ndarray, shape (S, N)
         The per-particle quantity binned along the track. phi2 in the paper.
         Any other per-particle quantity works, for example `v_los`, which yields
-        the kinematic analogues of the binned metrics.
+        the kinematic analogues of the binned metrics. To get both in one table,
+        leave this as phi2 and pass the other through `extra_quantities`.
     masks : np.ndarray of bool, shape (S, N)
         Membership masks from
         :func:`stream_analysis.geometry.measure_stream_length_width`.
@@ -198,12 +467,25 @@ def build_metrics_table(
         Total velocity dispersion in km/s, from
         :func:`stream_analysis.kinematics.compute_velocity_dispersion`.
     df_orbits : pandas.DataFrame
-        One row per stream, carrying the columns listed in `_ORBIT_COLUMNS`.
+        One row per stream, carrying the columns listed in `ORBIT_COLUMNS`.
         Aligned on index rather than assumed to be positional. See Notes.
     checkpoint_path : str, Path or None, keyword-only
-        If given, the binned half of the table is written to this parquet path
-        before the power spectra run, so a long job can be resumed or inspected.
-        Nothing is written when None, which is the default.
+        If given, everything computed before the power spectra is written to
+        this parquet path, so a long job can be resumed or inspected. Nothing is
+        written when None, which is the default.
+    compute_psd : bool, keyword-only
+        Whether to run the power-spectrum family. True by default. The Monte
+        Carlo noise floor is by far the most expensive part of the table, so
+        False is the fast path when only the binned, geometry and orbit columns
+        are wanted. The four columns of `PSD_COLUMNS` are then absent from the
+        result rather than present and NaN.
+    extra_quantities : mapping of str to np.ndarray, or None, keyword-only
+        Additional per-particle quantities to run the binned family on, as
+        ``{name: array}`` with each array shaped (S, N) like `quantity`. Each
+        one adds a block of eight columns suffixed with ``"_" + name``, appended
+        after the base table. Same bins, same rescaled phi1, same diagnostics.
+        See :func:`append_binned_metrics`, which does this to a table that
+        already exists.
     method : str, keyword-only
         PSD detection method, "peak_snr", "band_snr" or "ratio95". Defaults to
         "peak_snr", a per-frequency signal-to-noise ratio at 5 sigma. The
@@ -214,6 +496,9 @@ def build_metrics_table(
     bin_size : float, keyword-only
         Bin width along the length-rescaled phi1. The default 1/8 gives the eight
         bins of the paper.
+    detrend_order : int, keyword-only
+        Order of the polynomial in phi1 removed from the binned quantity before
+        binning. The default 3 is the paper's cubic.
     bin_width : float, keyword-only
         Density bin width in degrees.
     smoothing_sigma : float, keyword-only
@@ -234,6 +519,9 @@ def build_metrics_table(
     pandas.DataFrame
         One row per stream, indexed by `df_orbits.index` with index name
         ``stream_index``, carrying the columns of `METRIC_COLUMNS` in that order.
+        The four `PSD_COLUMNS` are dropped when ``compute_psd`` is False, and a
+        block of eight suffixed columns is appended for each entry of
+        `extra_quantities`.
 
     Raises
     ------
@@ -265,22 +553,22 @@ def build_metrics_table(
         return progress(it) if progress is not None else it
 
     # ---- localized binned metrics ----
-    metrics = []
-    for pos in _wrap(positions):
-        df = compute_local_binned_stats(
-            phi1[pos, masks[pos]] / lengths[pos],
-            quantity[pos, masks[pos]],
-            bin_size=bin_size,
-            quantity_name=quantity_name,
-        )
-        metrics.append(compute_bin_diagnostics(df, quantity_name=quantity_name))
-
-    df_final = pd.DataFrame(metrics, columns=_BINNED_COLUMNS, index=df_orbits.index)
+    df_final = _binned_block(
+        phi1,
+        quantity,
+        masks,
+        lengths,
+        positions,
+        df_orbits.index,
+        bin_size=bin_size,
+        quantity_name=quantity_name,
+        detrend_order=detrend_order,
+        wrap=_wrap,
+    )
     df_final.index.name = "stream_index"
     df_final["length_deg"] = lengths
     df_final["width_deg"] = widths
     df_final["vel.std.tot_km_s"] = np.asarray(vel_std_tot)
-    df_final["coef_of_var_stds"] = df_final["std_std_bins"] / df_final["mean_std_bins"]
 
     # Explicit alignment. df_final carries df_orbits' own index, and
     # _validate_alignment has already refused any index that cannot address the
@@ -292,41 +580,67 @@ def build_metrics_table(
     # dtypes are part of the contract, so the upcast is kept.
     df_final[_ORBIT_COLUMNS] = df_orbits[_ORBIT_COLUMNS].to_numpy()
 
+    # ---- the same binned family on any other quantities asked for ----
+    extra_columns: list[str] = []
+    for name, values in (extra_quantities or {}).items():
+        df_final = append_binned_metrics(
+            df_final,
+            phi1,
+            values,
+            masks,
+            lengths,
+            quantity_name=name,
+            bin_size=bin_size,
+            detrend_order=detrend_order,
+            progress=progress,
+        )
+        extra_columns.extend(binned_metric_columns(f"_{name}"))
+
+    # Fix the column order once, before anything is written out.
+    df_final = df_final[[c for c in METRIC_COLUMNS if c not in _PSD_COLUMNS] + extra_columns]
+
     if checkpoint_path is not None:
         path = Path(checkpoint_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         df_final.to_parquet(path, index=True)
 
     # ---- power-spectrum metrics ----
-    def _psd_metrics(phi1_track: np.ndarray) -> tuple[float, float, float, float | None]:
-        out = compute_linearized_density(
-            phi1_track,
-            detrend=DENSITY.detrend,
-            smoothing_sigma=smoothing_sigma,
-            bin_width=bin_width,
-        )
-        psd_out = compute_welch_psd(out["resid"], out["w"])
-        res = compute_sampling_psd_realizations(
-            out["hist_counts"],
-            smoothing_sigma_bins=smoothing_sigma,
-            w=out["w"],
-            n_realizations=n_realizations,
-            rng_seed=rng_seed,
-        )
-        return detect_stream_psd_metrics(
-            psd_out["freqs"],
-            psd_out["psd"],
-            w=out["w"],
-            psd_all=res["psd_all"],
-            method=method,
-            snr_threshold=snr_threshold,
-            nperseg=res["nperseg"],
-        )
+    # The expensive half. Every stream pays for n_realizations resamplings of its
+    # own density histogram, so this is where the runtime of a large table goes.
+    if compute_psd:
 
-    psd_metrics = [_psd_metrics(phi1[pos, masks[pos]]) for pos in _wrap(positions)]
+        def _psd_metrics(phi1_track: np.ndarray) -> tuple[float, float, float, float | None]:
+            out = compute_linearized_density(
+                phi1_track,
+                detrend=DENSITY.detrend,
+                smoothing_sigma=smoothing_sigma,
+                bin_width=bin_width,
+            )
+            psd_out = compute_welch_psd(out["resid"], out["w"])
+            res = compute_sampling_psd_realizations(
+                out["hist_counts"],
+                smoothing_sigma_bins=smoothing_sigma,
+                w=out["w"],
+                n_realizations=n_realizations,
+                rng_seed=rng_seed,
+            )
+            return detect_stream_psd_metrics(
+                psd_out["freqs"],
+                psd_out["psd"],
+                w=out["w"],
+                psd_all=res["psd_all"],
+                method=method,
+                snr_threshold=snr_threshold,
+                nperseg=res["nperseg"],
+            )
 
-    df_psd = pd.DataFrame(psd_metrics, columns=_PSD_COLUMNS, index=df_orbits.index)
-    df_final = pd.concat([df_final, df_psd], axis=1)
+        psd_metrics = [_psd_metrics(phi1[pos, masks[pos]]) for pos in _wrap(positions)]
+
+        df_psd = pd.DataFrame(psd_metrics, columns=_PSD_COLUMNS, index=df_orbits.index)
+        # The spectra block goes in its contracted place, ahead of any
+        # extra-quantity blocks, rather than on the end.
+        df_final = pd.concat([df_final.drop(columns=extra_columns), df_psd, df_final[extra_columns]], axis=1)
+
     df_final.index.name = "stream_index"
 
     return _normalize_missing(df_final)
